@@ -3,3 +3,7 @@
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
+
+[functions."form-submit"]
+  included_files = ["netlify/functions/lib/fonts/*"]
+  external_node_modules = ["pdfkit", "exceljs"]

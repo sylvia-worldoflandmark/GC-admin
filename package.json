@@ -1,0 +1,9 @@
+{
+  "name": "gc-admin-functions",
+  "private": true,
+  "dependencies": {
+    "exceljs": "4.4.0",
+    "pdfkit": "0.20.2"
+  },
+  "overrides": { "exceljs": { "uuid": "11.1.1" } }
+}

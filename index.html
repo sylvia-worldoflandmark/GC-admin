@@ -16515,6 +16515,7 @@ function _recMetaHtml(key,row,id){
 }
 function _webFmt(v,c){
   if(c.fmt==='serial') return _esc(_serial(_webKey,v));
+  if(c.fmt==='mailstatus') return _webMailBadge(v);
   if(c.fmt==='opsstatus') return _opsBadge(v);
   if(c.fmt==='suspect') return _suspectBadge(v);
   if(v==null||v==='') return WEB_DASH;
@@ -16539,8 +16540,43 @@ async function loadWebTable(key){
     return;
   }
   WEB_DB[key]=r.data||[];
+  var kind={web_inquiries:'inquiry',web_partner_apps:'partner',web_forms:'diagnostic'}[key];
+  var deliveries=await sb.from('web_form_deliveries').select('form_id,mail_status,mail_error,sent_at,attachment_error').eq('form_type',kind);
+  if(!deliveries.error){
+    var byId={};(deliveries.data||[]).forEach(function(d){byId[d.form_id]=d;});
+    WEB_DB[key].forEach(function(row){row._delivery=byId[row.id]||null;row._mail_status=row._delivery?row._delivery.mail_status:'legacy';});
+  }else{
+    WEB_DB[key].forEach(function(row){row._mail_status='unavailable';});
+  }
   renderWebTable();
 }
+function _webMailBadge(status){
+  var labels={prepared:'待寄送',sending:'寄送中（未確認）',sent:'已寄出',failed:'寄送失敗',unknown:'結果待確認',blocked:'防垃圾暫停',legacy:'舊資料／無紀錄',unavailable:'紀錄暫不可讀'};
+  return _badge(labels[status]||'無寄信紀錄',status==='sent'?'green':(['failed','unknown','blocked'].indexOf(status)>=0?'red':'gray'));
+}
+Object.keys(WEB_TABLES).forEach(function(k){WEB_TABLES[k].cols.push({k:'_mail_status',l:'填表人確認信',fmt:'mailstatus',w:'150px'});});
+function _webMailDetail(row){
+  var d=row._delivery;
+  return '<div style="margin-bottom:16px;padding:12px 16px;border:1px solid var(--border);border-radius:10px;font-size:12px;line-height:1.8;">填表人確認信：'+_webMailBadge(row._mail_status)+
+    (d&&d.sent_at?'　'+_esc(_webDtStr(d.sent_at)):'')+
+    (d&&d.mail_error?'<div style="color:#b91c1c;">'+_esc(d.mail_error)+'</div>':'')+
+    (d&&d.attachment_error?'<div style="color:#b91c1c;">'+_esc(d.attachment_error)+'</div>':'')+
+    '<div style="color:#6b7280;">已寄出表示寄信服務確認成功；不代表收件匣投遞保證。結果未確認時請先查寄件備份，勿直接重複寄送。</div></div>';
+}
+// 私有 PDF 需登入且為 GC 人員；舊 PDF 網址仍保留原下載方式。
+document.addEventListener('click',async function(e){
+  var a=e.target.closest&&e.target.closest('a[href]');if(!a)return;
+  var u;try{u=new URL(a.href);}catch(_){return;}
+  if(u.origin!=='https://admin-worlfoflandmark.netlify.app'||u.pathname!=='/.netlify/functions/form-file')return;
+  e.preventDefault();if(a.dataset.downloading)return;a.dataset.downloading='1';
+  try{
+    var session=await sb.auth.getSession(),jwt=session.data&&session.data.session&&session.data.session.access_token;
+    if(!jwt)throw new Error('請重新登入後台。');
+    var r=await fetch(u.href,{headers:{Authorization:'Bearer '+jwt}});
+    if(!r.ok){var error=await r.json();throw new Error(error.error||'下載失敗');}
+    var blob=await r.blob(),url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='GC-需求診斷表.pdf';link.click();setTimeout(function(){URL.revokeObjectURL(url);},3000);
+  }catch(err){alert(err.message||'附件下載失敗');}finally{delete a.dataset.downloading;}
+});
 function _webRows(){
   var rows=(WEB_DB[_webKey]||[]).slice();
   var q=(webSearch||'').trim().toLowerCase();
@@ -16702,7 +16738,7 @@ async function formSetStatus(idx,status){
 }
 function webDetail(idx){
   var cfg=WEB_TABLES[_webKey]; var row=(WEB_DB[_webKey]||[])[idx]; if(!row) return;
-  var body='', footerLeft='', footerRight='', footerPrimary='';
+  var body=_webMailDetail(row), footerLeft='', footerRight='', footerPrimary='';
   if(_webKey==='web_inquiries'){
     _opsInit(row,idx);
     body+=_opsProgressCard(row);
