@@ -7,7 +7,7 @@
      所以無障礙沒有被關掉（要連捏合都停才要加 user-scalable=no，刻意不加）。
      ⚠️ 有了這行，輸入框就不必再被逼到 16px —— 手機字級才能調回正常大小。 -->
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-<title>GC 後台管理系統 v1.6.4</title>
+<title>GC 後台管理系統 v1.6.6</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2306080e'/%3E%3Ctext x='16' y='23' font-family='Arial Black,sans-serif' font-weight='900' font-size='18' fill='%23ffffff' text-anchor='middle'%3EG%3Ctspan fill='%23BFC3C9'%3EC%3C/tspan%3E%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -14182,16 +14182,91 @@ async function saveSupplier(id){
     payload.created_time=new Date().toISOString(); payload.created_by=(currentUser?currentUser.full_name:'admin');
   }
   payload.updated_time=new Date().toISOString(); payload.updated_by=(currentUser?currentUser.full_name:'admin');
-  var btn=document.querySelector('#sup-modal .btn-primary'); if(btn){ btn.disabled=true; btn.textContent='儲存中…'; }
+  var _cur=null;
   if(!isNew){
-    var _cur=_find(DB.suppliers,id);
+    _cur=_find(DB.suppliers,id);
     if(_cur && !_recordChanged(_cur,payload)){ document.getElementById('sup-modal').remove(); if(typeof _toast==='function') _toast('未變更'); return; }
   }
+  /* ── 品牌方改名要連動商品（1.6.6，sylvia 2026-12-05）──────────────────────────
+     商品是用「品牌方名稱」掛在品牌方底下的（products.source_supplier ＝ suppliers.supplier_name），
+     兩邊之間沒有 id 相連。以前只改品牌方這一列，掛在舊名下的商品就全部對不到：
+     查不到聯絡窗口、收款幣別、結算稅別，開訂購單會卡在「查不到窗口」，
+     下次打開商品編輯時「品牌方名稱」下拉還會變回空白，一存檔就被洗成 null。
+     2026-09-11 那支「校正商品的品牌方名稱」SQL 修的 40 筆就是這樣來的。
+
+     窗口、電話、幣別、稅別、帳期這些**不用**連動 —— 商品身上沒有存，都是用名稱即時回查的
+     （hpContactOf、_ordSupTax…），品牌方這邊一改，商品那邊自然就是新的。
+     要連動的只有「名稱」本身。
+
+     已經開出去的訂購單**刻意不改**：purchase_orders / purchase_order_lines 裡的品牌方名稱
+     是開單當下的快照，那是寄給對方的文件，不能事後偷改。 */
+  var oldName=(_cur && _cur.supplier_name) || null;
+  var renamed=!!(oldName && name && oldName!==name);
+  var mergeInto=null;
+  if(renamed){
+    mergeInto=(DB.suppliers||[]).filter(function(s){ return s.supplier_name===name && String(s.id)!==String(id); })[0]||null;
+    if(mergeInto){
+      // 改成另一家已經在用的名字＝兩家合併。合併後商品分不回來，所以要講清楚再讓她按確定。
+      if(!confirm('「'+name+'」已經是另一筆品牌方資料（'+(mergeInto.supplier_uid||'')+'）的名稱。\n\n'+
+                  '改成同名等於把兩家合併：掛在「'+oldName+'」底下的商品會一起改到「'+name+'」，之後分不回來。\n\n確定要合併嗎？')) return;
+      payload.supplier_uid=mergeInto.supplier_uid;   // 同名共用同一個 UID（跟新增時的規則一致）
+    }
+  }
+  var btn=document.querySelector('#sup-modal .btn-primary'); if(btn){ btn.disabled=true; btn.textContent='儲存中…'; }
   var res= isNew ? await sb.from('suppliers').insert([payload]) : await sb.from('suppliers').update(_changedFields(_cur,payload)).eq('id',id);
   if(res.error){ var e=document.getElementById('sup-err'); e.textContent='儲存失敗：'+res.error.message; e.style.display='block'; if(btn){btn.disabled=false;btn.textContent='保存';} return; }
+  var cas=null;
+  if(renamed){ if(btn) btn.textContent='同步商品中…'; cas=await _supRenameCascade(oldName,name,id,mergeInto?mergeInto.supplier_uid:null); }
   document.getElementById('sup-modal').remove(); await loadSuppliers();
+  if(cas){
+    if(cas.err || cas.left>0){
+      alert('品牌方已改名為「'+name+'」，但商品沒有全部跟著改：\n\n'+
+            (cas.left>0?('還有 '+cas.left+' 個商品掛在舊名「'+oldName+'」底下。\n'):'')+
+            (cas.err?('錯誤訊息：'+cas.err+'\n'):'')+
+            '\n請截圖這段訊息回報；剩下的商品要另外補改（再到品牌方頁改一次名稱不會補到它們）。');
+    } else if(typeof _toast==='function'){
+      _toast('已改名，並同步 '+cas.prod+' 個商品'+(cas.sup?('、'+cas.sup+' 筆同名品牌方資料'):''));
+    }
+  }
 }
-async function deleteSupplier(id){ if(!confirm('確定刪除此品牌方紀錄？')) return; var r=await sb.from('suppliers').delete().eq('id',id); if(r.error){ alert('刪除失敗：'+r.error.message); return; } await loadSuppliers(); }
+/* 把掛在舊品牌方名稱下的東西一起改到新名稱。回傳 {prod, sup, left, err}。
+   ① 同名的其他品牌方列（同一家代理多個品牌時會分多列、共用 UID）—— 不一起改的話，
+      商品只認名稱，會分不清自己該跟哪一列。
+   ② 商品 products.source_supplier —— 一併押上 updated_time／updated_by，商品清單的「更新時間」看得到。
+   ③ 記憶體裡的 DB.products 與商品清單「品牌方」篩選的已選值也換掉，不用重整頁面。
+   ④ 最後再跟資料庫數一次舊名底下還剩幾個商品（left），不是 0 就讓上面跳警告。 */
+async function _supRenameCascade(oldName,newName,exceptId,uid){
+  var who=(currentUser?currentUser.full_name:'admin'), now=new Date().toISOString();
+  var out={prod:0, sup:0, left:0, err:null};
+  function _addErr(m){ out.err=(out.err?out.err+'；':'')+m; }
+  var supPatch={supplier_name:newName, updated_time:now, updated_by:who}; if(uid) supPatch.supplier_uid=uid;
+  var r1=await sb.from('suppliers').update(supPatch).eq('supplier_name',oldName).neq('id',exceptId).select('id');
+  if(r1.error) _addErr('同名品牌方：'+r1.error.message); else out.sup=(r1.data||[]).length;
+  var r2=await sb.from('products').update({source_supplier:newName, updated_time:now, updated_by:who}).eq('source_supplier',oldName).select('id');
+  if(r2.error) _addErr('商品：'+r2.error.message); else out.prod=(r2.data||[]).length;
+  (DB.products||[]).forEach(function(p){ if(p.source_supplier===oldName){ p.source_supplier=newName; p.updated_time=now; p.updated_by=who; } });
+  var w=MS['hp-win'];
+  if(w && w.indexOf(oldName)>=0){
+    MS['hp-win']=w.map(function(v){ return v===oldName?newName:v; }).filter(function(v,i,a){ return a.indexOf(v)===i; });
+    try{ var raw=JSON.parse(localStorage.getItem('gc_view_products')||'null'); if(raw&&raw.m){ raw.m['hp-win']=MS['hp-win'].slice(); localStorage.setItem('gc_view_products',JSON.stringify(raw)); } }catch(e){}
+  }
+  var r3=await sb.from('products').select('id',{count:'exact',head:true}).eq('source_supplier',oldName);
+  if(r3.error) _addErr('核對：'+r3.error.message); else out.left=r3.count||0;
+  return out;
+}
+async function deleteSupplier(id){
+  var row=_find(DB.suppliers||[],id)||{}, nm=row.supplier_name||'';
+  var msg='確定刪除此品牌方紀錄？';
+  // 同名的列都刪光了，掛在這個名字底下的商品就對不到品牌方了 —— 先數給她看
+  var others=(DB.suppliers||[]).filter(function(s){ return s.supplier_name===nm && String(s.id)!==String(id); }).length;
+  if(nm && !others){
+    var c=await sb.from('products').select('id',{count:'exact',head:true}).eq('source_supplier',nm);
+    var n=(c&&!c.error)?(c.count||0):0;
+    if(n>0) msg='「'+nm+'」底下還有 '+n+' 個商品。\n\n刪掉之後這些商品會對不到品牌方：查不到聯絡窗口、結算稅別，開訂購單會卡住。\n（如果只是要改名，請按「編輯」改名，商品會一起跟著改。）\n\n確定還是要刪除嗎？';
+  }
+  if(!confirm(msg)) return;
+  var r=await sb.from('suppliers').delete().eq('id',id); if(r.error){ alert('刪除失敗：'+r.error.message); return; } await loadSuppliers();
+}
 
 /* ---------- 介紹人管理 referrers ---------- */
 /* 官網診斷表的「介紹人」下拉名單。官網只讀 public_referrers 視圖（僅啟用中、僅三個欄位），
@@ -14669,13 +14744,15 @@ function hpRowsHtml(rows){
       '<td style="text-align:right;white-space:nowrap;background:#fffdf7;">'+hpSupplyCell(p)+'</td>'+
       '<td style="text-align:right;white-space:nowrap;">'+hpSuggCell(p)+'</td>'+
       '<td style="white-space:nowrap;">'+hpWindowCell(p)+'</td>'+
+      '<td style="color:#6b7280;white-space:nowrap;font-variant-numeric:tabular-nums;">'+hpTimeCell(p.created_time)+'</td>'+
+      '<td style="color:#6b7280;white-space:nowrap;font-variant-numeric:tabular-nums;">'+hpTimeCell(p.updated_time)+'</td>'+
       '<td style="color:#6b7280;white-space:nowrap;">'+hpEsc(p.updated_by||p.created_by||'')+'</td>'+
       '<td style="text-align:center;white-space:nowrap;">'+hpPubCell(p)+'</td>'+
       '<td style="text-align:right;white-space:nowrap;">'+
         '<button class="btn btn-secondary" style="padding:3px 9px;font-size:12px;" onclick="openProductModal(\''+p.id+'\',false)">編輯</button> '+
         '<button class="btn btn-secondary" style="padding:3px 9px;font-size:12px;color:#dc2626;" onclick="deleteProduct(\''+p.id+'\')">刪除</button>'+
       '</td></tr>';
-  }).join('') : '<tr><td colspan="13" style="text-align:center;color:var(--text-dim);padding:40px;">尚無商品，點右上「新增商品」或「批量匯入」</td></tr>';
+  }).join('') : '<tr><td colspan="15" style="text-align:center;color:var(--text-dim);padding:40px;">尚無商品，點右上「新增商品」或「批量匯入」</td></tr>';
 }
 /* 商品 → 聯絡窗口（人）：用商品的 source_supplier（＝品牌方名稱）回查 suppliers 的 contact_name。
    表格「品牌方名稱」欄的灰字與篩選的「全部窗口」都走這一支 —— 看到的跟篩出來的才不會兜不起來。
@@ -14687,6 +14764,14 @@ function hpContactOf(p){
   var list=DB.suppliers||[];
   for(var i=0;i<list.length;i++){ if(list[i].supplier_name===sn && list[i].contact_name) return list[i].contact_name; }
   return '';
+}
+/* 建立時間／更新時間欄（1.6.6，sylvia 2026-12-05）。
+   台北時間、只到分鐘（表格已經很寬，秒數放滑鼠移上去的提示裡）。
+   跟其他頁一樣走 _dt() → fmtTime() → _tpeDateTime()，不自己另算時區。 */
+function hpTimeCell(v){
+  if(!v) return HP_DASH;
+  var full=_dt(v); if(!full||full==='—') return HP_DASH;
+  return '<span title="'+hpEsc(full)+'">'+hpEsc(full.slice(0,16))+'</span>';
 }
 // 品牌方名稱欄：主值是品牌方名稱，查得到聯絡窗口就在後面補一段灰字
 function hpWindowCell(p){
@@ -14818,7 +14903,7 @@ function renderProducts(){
     // 目前套用中的篩選條件（內容由 hpFiltSync() 填；沒有條件時 :empty 會讓它不佔高度）
     '<div class="filt-chips" id="hp-filt-chips"></div>'+
     '<div class="table-card"><div class="table-wrap"><table id="hp-prod-table" style="min-width:max-content;width:100%;"><thead><tr>'+
-      '<th style="width:32px;text-align:center;"><input type="checkbox" id="hp-head-chk" onclick="hpSelAllPage(this)" title="全選／取消本頁" style="width:15px;height:15px;cursor:pointer;"></th>'+'<th>縮圖</th><th>SKU</th><th>商品名稱</th><th>類別</th><th>品牌</th><th>存貨地區</th><th style="text-align:right;" title="給我們的成本，含稅優先（跟訂購模組試算用的是同一個數字）。對內欄位，匯出貨盤表不會帶出去">供貨價</th><th style="text-align:right;">建議售價</th><th title="商品跟哪一家叫貨（品牌方名稱）。灰字是那家的聯絡窗口，由品牌方資料自動帶出來，不是存在商品上的">品牌方名稱</th><th>最後操作人</th><th style="text-align:center;" title="控制商品是否顯示在官網貨盤頁">官網</th><th style="text-align:right;">操作</th>'+
+      '<th style="width:32px;text-align:center;"><input type="checkbox" id="hp-head-chk" onclick="hpSelAllPage(this)" title="全選／取消本頁" style="width:15px;height:15px;cursor:pointer;"></th>'+'<th>縮圖</th><th>SKU</th><th>商品名稱</th><th>類別</th><th>品牌</th><th>存貨地區</th><th style="text-align:right;" title="給我們的成本，含稅優先（跟訂購模組試算用的是同一個數字）。對內欄位，匯出貨盤表不會帶出去">供貨價</th><th style="text-align:right;">建議售價</th><th title="商品跟哪一家叫貨（品牌方名稱）。灰字是那家的聯絡窗口，由品牌方資料自動帶出來，不是存在商品上的">品牌方名稱</th><th title="商品第一次建檔的時間（台北時間）">建立時間</th><th title="最後一次有欄位真的變動的時間（台北時間）：編輯存檔、批量匯入、批次配圖、上下架、品牌方改名連動都算；匯入檔內容跟現有資料一樣的列不會動到這個時間">更新時間</th><th>最後操作人</th><th style="text-align:center;" title="控制商品是否顯示在官網貨盤頁">官網</th><th style="text-align:right;">操作</th>'+
     '</tr></thead><tbody id="hp-tbody"></tbody></table></div>'+
     '<div class="pagination"><span id="hp-count"></span>'+
       '<div style="display:flex;align-items:center;gap:14px;">'+
@@ -15085,6 +15170,10 @@ function openProductModal(id,isNew){
     return '<button type="button" class="pf-region-chip" data-region="'+r+'" data-on="'+(on?'1':'0')+'" onclick="hpToggleRegion(this)" style="padding:7px 15px;border-radius:18px;border:1px solid '+(on?'#bcd3f7':'#e5e7eb')+';background:'+(on?'#eff4ff':'#fff')+';color:'+(on?'#2563eb':'#6b7280')+';font-size:13px;cursor:pointer;margin:0 8px 8px 0;">'+r+'</button>'; }).join('');
   function sel(idk,arr,cur,blank){ return '<select class="cm-input" id="pf-'+idk+'">'+(blank?'<option value="">請選擇</option>':'')+arr.map(function(o){var v=Array.isArray(o)?o[0]:o;var l=Array.isArray(o)?o[1]:o;return '<option value="'+hpEsc(v)+'"'+((cur||'')===v?' selected':'')+'>'+hpEsc(l)+'</option>';}).join('')+'</select>'; }
   var supSeen={}, supOpts=[]; (DB.suppliers||[]).forEach(function(s){ if(!s.supplier_name) return; var _l=s.supplier_name+(s.contact_name?' － '+s.contact_name:''); if(supSeen[_l]) return; supSeen[_l]=1; supOpts.push({v:s.supplier_name,l:_l}); });
+  // 1.6.6：商品身上的品牌方名稱如果在品牌方頁找不到（以前改過名沒連動、或那一列被刪了），
+  // 下拉原本會顯示「請選擇品牌方」，一存檔就把名稱洗成空白。改成保留原值並標出來。
+  if(p.source_supplier && !supOpts.some(function(o){ return o.v===p.source_supplier; }))
+    supOpts.unshift({v:p.source_supplier, l:p.source_supplier+'（品牌方頁找不到這一家）'});
   var langTabs=HP_LANGS.map(function(L,i){ return '<button type="button" class="hp-lang-tab" data-l="'+L[0]+'" onclick="hpTab(\''+L[0]+'\')" style="padding:7px 16px;border:none;background:'+(i===0?'#2563eb':'#f3f4f6')+';color:'+(i===0?'#fff':'#6b7280')+';border-radius:8px;margin-right:8px;font-size:13px;cursor:pointer;">'+L[1]+'</button>'; }).join('');
   var langPanels=HP_LANGS.map(function(L,i){ var c=L[0];
     return '<div class="hp-lang-panel" data-l="'+c+'" style="display:'+(i===0?'block':'none')+';">'+
@@ -15664,7 +15753,7 @@ async function hpImpRun(){
   hpSkuCount={};
   var btn=document.getElementById('hp-imp-run'); if(btn){ btn.disabled=true; btn.textContent='匯入中…'; }
   var who=(currentUser?currentUser.full_name:'admin'), now=new Date().toISOString();
-  var done=0, fail=0, firstErr='';
+  var done=0, fail=0, same=0, firstErr='';
   // ─ 配 SKU 前，先跟「資料庫」要每個前綴目前的最大流水號，避免記憶體清單沒載齊/超過 1000 筆而從頭配號撞號 ─
   var _st0=document.getElementById('hp-imp-status'); if(_st0) _st0.textContent='檢查 SKU 流水號…';
   var _needPre={};
@@ -15691,6 +15780,9 @@ async function hpImpRun(){
       // 修正前是整筆覆寫，空白儲存格會變成 null 寫回去 —— 品牌方只寄價格表時，
       // 產品敘述／賣點／HSCODE／箱材積／效期／備註等約 25 個欄位會被一次清空。
       var _ex=_find(DB.products, r.id);
+      // 1.6.6：預覽已經標「無欄位變動」的列就真的不寫。以前照樣送 update，
+      // 重新匯入同一份檔會把所有商品的「更新時間」「最後操作人」一次洗成現在。
+      if(_ex && hpImpChangedCount(_ex, pl)===0){ same++; continue; }
       pl=hpImpMergePayload(_ex, pl);
       res=await sb.from('products').update(pl).eq('id',r.id);
     }
@@ -15705,12 +15797,12 @@ async function hpImpRun(){
   if(fail){
     // 有失敗：保留視窗、把原因顯示在狀態列，方便截圖回報
     var st2=document.getElementById('hp-imp-status');
-    if(st2){ st2.style.color='#dc2626'; st2.textContent='匯入完成：成功 '+done+' 筆、失敗 '+fail+' 筆。失敗原因：'+firstErr; }
+    if(st2){ st2.style.color='#dc2626'; st2.textContent='匯入完成：成功 '+done+' 筆、失敗 '+fail+' 筆'+(same?('、內容沒變 '+same+' 筆'):'')+'。失敗原因：'+firstErr; }
     var btn2=document.getElementById('hp-imp-run'); if(btn2){ btn2.disabled=false; btn2.textContent='重試匯入'; }
-    alert('匯入完成：成功 '+done+' 筆，失敗 '+fail+' 筆\n\n第一筆失敗原因：\n'+firstErr+'\n\n（完整訊息也印在瀏覽器主控台 Console）');
+    alert('匯入完成：成功 '+done+' 筆，失敗 '+fail+' 筆'+(same?('，內容沒變 '+same+' 筆（未寫入）'):'')+'\n\n第一筆失敗原因：\n'+firstErr+'\n\n（完整訊息也印在瀏覽器主控台 Console）');
   } else {
     document.getElementById('imp-modal').remove();
-    alert('匯入完成：成功 '+done+' 筆');
+    alert('匯入完成：成功 '+done+' 筆'+(same?('\n另有 '+same+' 筆內容跟現有資料一樣，沒有寫入（更新時間不變）'):''));
   }
   await loadProducts();
 }
